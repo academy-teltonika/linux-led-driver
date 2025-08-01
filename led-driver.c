@@ -6,19 +6,79 @@
 #include <linux/cdev.h>
 #include <linux/fs.h>
 
-static struct {
-  struct gpio_desc *led_gpio;
-  dev_t cdev_number;
-  struct cdev cdev;
-  bool led_state;
-} driver_data;
+#define MAX_BUF_LEN 128
 
-static ssize_t read(struct file *file, char __user *buffer, size_t count, loff_t *ppos ) {
-  return 0;
+static const size_t g_max_devices = 3;
+static size_t g_current_devices = 0;
+
+static struct class *g_device_class;
+static dev_t g_device_major;
+
+// TODO Need a mutex here?
+struct device_data {
+  struct gpio_desc *led_gpio;
+  dev_t device_number;
+  struct cdev cdev;
+
+  bool led_state;
+  size_t led_interval;
+};
+
+static struct device *get_driver_device_from_file(struct file *file) {
+  struct kobject *driver_device_kobj = file->f_inode->i_cdev->kobj.parent;
+  return container_of(driver_device_kobj, struct device, kobj);
 }
 
-static ssize_t write(struct file *file, const char __user *buffer, size_t count, loff_t *ppos) {
-  return 0;
+static void change_led_state(struct device_data *data, bool state, size_t interval) {
+  return;
+}
+
+static ssize_t read(struct file *file, char __user *user_buf, size_t count, loff_t *offset ) {
+  if (*offset > 0) {
+    return 0;
+  }
+
+  struct device *dev = get_driver_device_from_file(file);
+  struct device_data *data = dev_get_drvdata(dev); // Will this blow up in certain conditions? Idk.
+
+  char buf[MAX_BUF_LEN];
+  snprintf(buf,
+    sizeof(buf),
+    "STATE %s\nINTERVAL %d\n",
+    data->led_state ? "on" : "off",
+    data->led_interval
+  );
+  size_t data_len = strlen(buf);
+
+  if (count > data_len) {
+    count = data_len;
+  }
+
+  if (copy_to_user(user_buf, buf, count)) {
+    return -EFAULT;
+  }
+
+  *offset += count;
+
+  return count;
+}
+
+static ssize_t write(struct file *file, const char __user *user_buf, size_t count, loff_t *offset) {
+
+  char buf[MAX_BUF_LEN];
+  size_t num_to_copy = sizeof(buf);
+  size_t num_copied;
+
+  if (count < num_to_copy) {
+    num_to_copy = count;
+  }
+
+  num_copied = copy_from_user(buf, user_buf, num_to_copy);
+  printk("NUM_TO_COPY=%d", )
+  printk("NUM_COPIED=%d", num_copied);
+  printk("NUM_COPIED=%d", num_copied);
+  
+  return count;
 }
 
 static struct file_operations cdev_operations = {
@@ -29,39 +89,70 @@ static struct file_operations cdev_operations = {
 
 static int driver_probe(struct platform_device *pdev) {
   int result;
+  struct device *dev = &pdev->dev;
 
-  dev_info(&pdev->dev, "Probing");
+  dev_info(dev, "Probing");
 
-  driver_data.led_gpio= devm_gpiod_get(&pdev->dev, "power", GPIOD_OUT_HIGH);
-  if (IS_ERR(driver_data.led_gpio)) {
-    dev_err(&pdev->dev, "Failed to bind led GPIO.");
+  if (g_current_devices == g_max_devices) {
+    dev_err(dev, "Driver only supports up to %d devices", g_max_devices);
     return -1; // TODO Correct error number.
   }
 
-  result = alloc_chrdev_region(&driver_data.cdev_number, 0, 1, "led-driver");
-  if (result) {
-    dev_err(&pdev->dev, "Failed to register device number: %i.", result); // TODO: Error string.
-    return result;
-  }
-  dev_info(&pdev->dev, "Cdev_number = %i", result);
+  struct device_data *data = devm_kzalloc(dev, sizeof(struct device_data), GFP_KERNEL);
+	if (!data) {
+		result = -ENOMEM;
+	}
 
-  cdev_init(&driver_data.cdev, &cdev_operations);
-  result = cdev_add(&driver_data.cdev, driver_data.cdev_number, 1);
-  if (result) {
-    dev_err(&pdev->dev, "Failed to create character device: %i.", result); // TODO: Error string.
-    unregister_chrdev_region(driver_data.cdev_number, 1);
-    return result;
+  data->led_gpio= devm_gpiod_get(dev, "power", GPIOD_OUT_HIGH); // Managed.
+  if (IS_ERR(data->led_gpio)) {
+    dev_err(dev, "Failed to bind led GPIO.");
+    // TODO kzalloc memory leak.
+    return -1; // TODO Correct error number.
   }
 
+  cdev_init(&data->cdev, &cdev_operations);
+  cdev_set_parent(&data->cdev, &dev->kobj);
+  data->device_number = MKDEV(g_device_major, g_current_devices);
+  result = cdev_add(&data->cdev, data->device_number, 1);
+  if (result) {
+    dev_err(&pdev->dev, "Failed to create character device.");
+    // TODO kzalloc memory leak.
+    return result;
+  }
+
+  struct device* device = device_create(
+    g_device_class,
+    dev,
+    data->device_number,
+    NULL,
+    "led%u",
+    g_current_devices
+  );
+  if (IS_ERR(device)) {
+    dev_err(dev, "Failed to create sysfs device");
+    // TODO kzalloc memory leak.
+    return -2; // TODO Correct error number.
+  }
+
+  dev_set_drvdata(dev, data);
+
+  g_current_devices++;
   return 0;
 }
 
 static void driver_remove(struct platform_device *pdev) {
-  dev_info(&pdev->dev, "Removing");
-  cdev_del(&driver_data.cdev);
-  unregister_chrdev_region(driver_data.cdev_number, 1);
-  dev_info(&pdev->dev, "Unregistered cdev number");
-  dev_info(&pdev->dev, "Data is NULL.");
+  struct device *dev = &pdev->dev;
+  dev_info(dev, "Removing...");
+
+  struct device_data *data = dev_get_drvdata(dev);
+
+  device_destroy(g_device_class, data->device_number);
+  dev_info(dev, "Removed device from sysfs");
+
+  cdev_del(&data->cdev);
+  dev_info(dev, "Unregistered cdev");
+
+  // TODO Currently does not release device minor number.
 }
 
 static const struct of_device_id driver_match[] = {
@@ -80,12 +171,32 @@ static struct platform_driver led_driver = {
 };
 
 int init_module() {
-  platform_driver_register(&led_driver);
+  int result;
+  
+  g_device_class = class_create("led");
+  if (IS_ERR(g_device_class)) {
+    return -1; // TODO Correct error number.
+  }
+
+  dev_t device_number;
+  result = alloc_chrdev_region(&device_number, 0, g_max_devices, "led-driver");
+  if (result) {
+    return result;
+  }
+  g_device_major = MAJOR(device_number); // TODO Is MAJOR macro needed?
+
+  result = platform_driver_register(&led_driver);
+  if (result) {
+    return result;
+  }
+
   return 0;
 }
 
 void cleanup_module() {
   platform_driver_unregister(&led_driver);
+  class_destroy(g_device_class);
+  unregister_chrdev_region(g_device_major, 1);
 }
 
 MODULE_LICENSE("GPL");
