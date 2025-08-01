@@ -1,0 +1,7 @@
+*.o
+*.cmd
+*.order
+*.mod
+*.mod.c
+*.ko
+*.symvers
