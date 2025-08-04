@@ -5,6 +5,8 @@
 #include <linux/gpio/consumer.h>
 #include <linux/cdev.h>
 #include <linux/fs.h>
+#include <linux/delay.h>
+#include <linux/string.h>
 
 #define MAX_BUF_LEN 128
 
@@ -13,15 +15,21 @@ static size_t g_current_devices = 0;
 
 static struct class *g_device_class;
 static dev_t g_device_major;
+static struct workqueue_struct *g_workqueue; 
+
+struct led_state {
+  bool power;
+  size_t blink_interval;
+  size_t blink_length;
+};
 
 // TODO Need a mutex here?
 struct device_data {
   struct gpio_desc *led_gpio;
   dev_t device_number;
   struct cdev cdev;
-
-  bool led_state;
-  size_t led_interval;
+  struct work_struct work_offload;
+  struct led_state led_state;
 };
 
 static struct device *get_driver_device_from_file(struct file *file) {
@@ -29,11 +37,58 @@ static struct device *get_driver_device_from_file(struct file *file) {
   return container_of(driver_device_kobj, struct device, kobj);
 }
 
-static void change_led_state(struct device_data *data, bool state, size_t interval) {
-  return;
+static bool parse_input(char *input, size_t len, struct led_state *state) {
+  const char *DELIMITERS = " \n";
+  char *power_str = strsep(&input, DELIMITERS);
+  char *blink_interval_str = strsep(&input, DELIMITERS);
+  char *blink_length_str = strsep(&input, DELIMITERS);
+
+  if (strncmp(power_str, "on", len) == 0) {
+    state->power = true;
+  } else if (strncmp(power_str, "off", len) == 0) {
+    state->power = false;
+  } else {
+    printk("Shit power");
+    return false;
+  }
+
+  // Safe, as we are only parsing integers.
+  if (sscanf(blink_interval_str, "%d", &state->blink_interval) != 1) {
+    printk("Shit interval");
+    return false;
+  }
+
+  if (sscanf(blink_length_str, "%d", &state->blink_length) != 1) {
+    printk("Shit lenght");
+    return false;
+  }
+
+  return true;
 }
 
-static ssize_t read(struct file *file, char __user *user_buf, size_t count, loff_t *offset ) {
+static void blink_led(struct work_struct *work) {
+  struct device_data *data = container_of(work, struct device_data, work_offload);
+  while(true) {
+    gpiod_direction_output(data->led_gpio, true);
+    msleep(data->led_state.blink_length);
+    gpiod_direction_output(data->led_gpio, false);
+    msleep(data->led_state.blink_interval);
+  }
+}
+
+static void update_led_state(struct device_data *data, struct led_state state) {
+  
+  // INIT_WORK(&data->work, );
+  // queue_work(g_workqueue, &tmp_work);
+
+  if (state.blink_interval > 0 && state.blink_length > 0) {
+    
+  }
+
+}
+
+static ssize_t read(struct file *file, char __user *user_buf,
+                    size_t count, loff_t *offset ) {
   if (*offset > 0) {
     return 0;
   }
@@ -44,9 +99,10 @@ static ssize_t read(struct file *file, char __user *user_buf, size_t count, loff
   char buf[MAX_BUF_LEN];
   snprintf(buf,
     sizeof(buf),
-    "STATE %s\nINTERVAL %d\n",
-    data->led_state ? "on" : "off",
-    data->led_interval
+    "STATE %s\nBLINK\n├── INTERVAL %d\n└── LENGTH %d\n",
+    data->led_state.power ? "on" : "off",
+    data->led_state.blink_interval,
+    data->led_state.blink_length
   );
   size_t data_len = strlen(buf);
 
@@ -63,21 +119,28 @@ static ssize_t read(struct file *file, char __user *user_buf, size_t count, loff
   return count;
 }
 
-static ssize_t write(struct file *file, const char __user *user_buf, size_t count, loff_t *offset) {
-
-  char buf[MAX_BUF_LEN];
-  size_t num_to_copy = sizeof(buf);
-  size_t num_copied;
-
-  if (count < num_to_copy) {
-    num_to_copy = count;
+static ssize_t write(struct file *file, const char __user *user_buf,
+                     size_t count, loff_t *offset) {
+  char buf[MAX_BUF_LEN] = {};
+  if (count >= sizeof(buf)) {
+    count = sizeof(buf) - 1;    
   }
 
-  num_copied = copy_from_user(buf, user_buf, num_to_copy);
-  printk("NUM_TO_COPY=%d", )
-  printk("NUM_COPIED=%d", num_copied);
-  printk("NUM_COPIED=%d", num_copied);
+  if (copy_from_user(buf, user_buf, count)) {
+    return -EFAULT;
+  }
+
+  struct led_state state;
+  if (!parse_input(buf, sizeof(buf), &state)) {
+    goto end;
+  }
   
+  // Will this blow up in certain conditions? Idk.
+  struct device *dev = get_driver_device_from_file(file);
+  struct device_data *data = dev_get_drvdata(dev); 
+  update_led_state(data, state);
+  
+end:
   return count;
 }
 
@@ -103,12 +166,14 @@ static int driver_probe(struct platform_device *pdev) {
 		result = -ENOMEM;
 	}
 
-  data->led_gpio= devm_gpiod_get(dev, "power", GPIOD_OUT_HIGH); // Managed.
+	enum gpiod_flags gpio_flags = GPIOD_OUT_HIGH;
+  data->led_gpio= devm_gpiod_get(dev, "power", gpio_flags);
   if (IS_ERR(data->led_gpio)) {
     dev_err(dev, "Failed to bind led GPIO.");
     // TODO kzalloc memory leak.
     return -1; // TODO Correct error number.
   }
+  data->led_state.power = gpio_flags == GPIOD_OUT_HIGH;
 
   cdev_init(&data->cdev, &cdev_operations);
   cdev_set_parent(&data->cdev, &dev->kobj);
@@ -142,35 +207,34 @@ static int driver_probe(struct platform_device *pdev) {
 
 static void driver_remove(struct platform_device *pdev) {
   struct device *dev = &pdev->dev;
-  dev_info(dev, "Removing...");
-
   struct device_data *data = dev_get_drvdata(dev);
 
   device_destroy(g_device_class, data->device_number);
-  dev_info(dev, "Removed device from sysfs");
-
   cdev_del(&data->cdev);
-  dev_info(dev, "Unregistered cdev");
 
-  // TODO Currently does not release device minor number.
+  dev_info(dev, "Removed");
+  // Currently does not release internal dev minor number upon device removal.
+  // Probably does not need to, as there is not intention of supporting
+  // hot-plugging in this driver.
 }
 
-static const struct of_device_id driver_match[] = {
+static const struct of_device_id g_driver_match[] = {
   { .compatible = "led-device" },
   {},
 };
 
-static struct platform_driver led_driver = {
+static struct platform_driver g_led_driver = {
   .driver = {
     .name = "led-driver",
     .owner = THIS_MODULE,
-    .of_match_table = driver_match,
+    .of_match_table = g_driver_match,
   },
   .probe = driver_probe,
   .remove = driver_remove,
 };
 
 int init_module() {
+  printk("INIT");
   int result;
   
   g_device_class = class_create("led");
@@ -178,14 +242,19 @@ int init_module() {
     return -1; // TODO Correct error number.
   }
 
-  dev_t device_number;
-  result = alloc_chrdev_region(&device_number, 0, g_max_devices, "led-driver");
+  result = alloc_chrdev_region(&g_device_major, 0, g_max_devices, "led-driver");
   if (result) {
+    // TODO Free chrdev_region, remove class.
     return result;
   }
-  g_device_major = MAJOR(device_number); // TODO Is MAJOR macro needed?
+  g_device_major = MAJOR(g_device_major);
 
-  result = platform_driver_register(&led_driver);
+  g_workqueue = alloc_workqueue("led-driver-wq", WQ_HIGHPRI, g_max_devices);
+  if (g_workqueue == NULL) {
+    return -2; // TODO Correct error number.
+  }
+
+  result = platform_driver_register(&g_led_driver);
   if (result) {
     return result;
   }
@@ -194,7 +263,8 @@ int init_module() {
 }
 
 void cleanup_module() {
-  platform_driver_unregister(&led_driver);
+  printk("CLEANUP");
+  platform_driver_unregister(&g_led_driver);
   class_destroy(g_device_class);
   unregister_chrdev_region(g_device_major, 1);
 }
