@@ -23,12 +23,13 @@ struct led_state {
   size_t blink_length;
 };
 
-// TODO Need a mutex here?
 struct device_data {
-  struct gpio_desc *led_gpio;
+  // struct mutex lock;
   dev_t device_number;
   struct cdev cdev;
-  struct work_struct work_offload;
+  struct gpio_desc *led_gpio;
+  bool led_blink_enabled; // Hacky.
+  struct work_struct led_blink_work;
   struct led_state led_state;
 };
 
@@ -48,18 +49,15 @@ static bool parse_input(char *input, size_t len, struct led_state *state) {
   } else if (strncmp(power_str, "off", len) == 0) {
     state->power = false;
   } else {
-    printk("Shit power");
     return false;
   }
 
   // Safe, as we are only parsing integers.
   if (sscanf(blink_interval_str, "%d", &state->blink_interval) != 1) {
-    printk("Shit interval");
     return false;
   }
 
   if (sscanf(blink_length_str, "%d", &state->blink_length) != 1) {
-    printk("Shit lenght");
     return false;
   }
 
@@ -67,7 +65,7 @@ static bool parse_input(char *input, size_t len, struct led_state *state) {
 }
 
 static void blink_led(struct work_struct *work) {
-  struct device_data *data = container_of(work, struct device_data, work_offload);
+  struct device_data *data = container_of(work, struct device_data, led_blink_work);
   while(true) {
     gpiod_direction_output(data->led_gpio, true);
     msleep(data->led_state.blink_length);
@@ -77,14 +75,19 @@ static void blink_led(struct work_struct *work) {
 }
 
 static void update_led_state(struct device_data *data, struct led_state state) {
-  
-  // INIT_WORK(&data->work, );
-  // queue_work(g_workqueue, &tmp_work);
+  // mutex_lock(data->mutex);
+  data->led_state = state;
 
-  if (state.blink_interval > 0 && state.blink_length > 0) {
+  cancel_work(&data->led_blink_work);
     
+  if (state.power && state.blink_interval > 0 && state.blink_length > 0) {
+    // INIT_WORK(&data->led_blink_work, blink_led);
+    // queue_work(g_workqueue, &data->led_blink_work);
+  } else {
+    gpiod_direction_output(data->led_gpio, data->led_state.power);
   }
 
+  // mutex_unlock(data->mutex);
 }
 
 static ssize_t read(struct file *file, char __user *user_buf,
@@ -92,9 +95,11 @@ static ssize_t read(struct file *file, char __user *user_buf,
   if (*offset > 0) {
     return 0;
   }
+  printk("READING");
 
+  // Will this blow up in certain conditions? Idk.
   struct device *dev = get_driver_device_from_file(file);
-  struct device_data *data = dev_get_drvdata(dev); // Will this blow up in certain conditions? Idk.
+  struct device_data *data = dev_get_drvdata(dev);
 
   char buf[MAX_BUF_LEN];
   snprintf(buf,
@@ -166,7 +171,7 @@ static int driver_probe(struct platform_device *pdev) {
 		result = -ENOMEM;
 	}
 
-	enum gpiod_flags gpio_flags = GPIOD_OUT_HIGH;
+	enum gpiod_flags gpio_flags = GPIOD_OUT_LOW;
   data->led_gpio= devm_gpiod_get(dev, "power", gpio_flags);
   if (IS_ERR(data->led_gpio)) {
     dev_err(dev, "Failed to bind led GPIO.");
@@ -264,6 +269,7 @@ int init_module() {
 
 void cleanup_module() {
   printk("CLEANUP");
+  flush_workqueue(g_workqueue);
   platform_driver_unregister(&g_led_driver);
   class_destroy(g_device_class);
   unregister_chrdev_region(g_device_major, 1);
