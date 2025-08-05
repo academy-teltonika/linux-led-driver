@@ -10,12 +10,11 @@
 
 #define MAX_BUF_LEN 128
 
-static const size_t g_max_devices = 3;
+static const size_t g_max_devices = 4;
 static size_t g_current_devices = 0;
 
 static struct class *g_device_class;
 static dev_t g_device_major;
-static struct workqueue_struct *g_workqueue; 
 
 struct led_state {
   bool power;
@@ -24,12 +23,11 @@ struct led_state {
 };
 
 struct device_data {
-  // struct mutex lock;
   dev_t device_number;
   struct cdev cdev;
   struct gpio_desc *led_gpio;
-  bool led_blink_enabled; // Hacky.
-  struct work_struct led_blink_work;
+  struct timer_list led_blink_timer;
+  bool led_blink_timer_previous_state;
   struct led_state led_state;
 };
 
@@ -64,30 +62,34 @@ static bool parse_input(char *input, size_t len, struct led_state *state) {
   return true;
 }
 
-static void blink_led(struct work_struct *work) {
-  struct device_data *data = container_of(work, struct device_data, led_blink_work);
-  while(true) {
-    gpiod_direction_output(data->led_gpio, true);
-    msleep(data->led_state.blink_length);
+static void blink_led(struct timer_list *timer) {
+  struct device_data *data = container_of(timer, struct device_data, led_blink_timer);
+  struct led_state *led_state = &data->led_state; 
+  bool *blink_previous_state = &data->led_blink_timer_previous_state;
+
+  if (*blink_previous_state) {
     gpiod_direction_output(data->led_gpio, false);
-    msleep(data->led_state.blink_interval);
+    *blink_previous_state = false;
+    mod_timer(timer, jiffies + msecs_to_jiffies(led_state->blink_interval));
+  } else {
+    gpiod_direction_output(data->led_gpio, true);
+    *blink_previous_state = true;
+    mod_timer(timer, jiffies + msecs_to_jiffies(led_state->blink_length));
   }
 }
 
 static void update_led_state(struct device_data *data, struct led_state state) {
-  // mutex_lock(data->mutex);
+  timer_shutdown_sync(&data->led_blink_timer);
+
   data->led_state = state;
 
-  cancel_work(&data->led_blink_work);
-    
   if (state.power && state.blink_interval > 0 && state.blink_length > 0) {
-    // INIT_WORK(&data->led_blink_work, blink_led);
-    // queue_work(g_workqueue, &data->led_blink_work);
+    data->led_blink_timer_previous_state = false;
+    timer_setup(&data->led_blink_timer, blink_led, 0);
+    blink_led(&data->led_blink_timer);
   } else {
-    gpiod_direction_output(data->led_gpio, data->led_state.power);
+    gpiod_direction_output(data->led_gpio, state.power);
   }
-
-  // mutex_unlock(data->mutex);
 }
 
 static ssize_t read(struct file *file, char __user *user_buf,
@@ -95,9 +97,7 @@ static ssize_t read(struct file *file, char __user *user_buf,
   if (*offset > 0) {
     return 0;
   }
-  printk("READING");
 
-  // Will this blow up in certain conditions? Idk.
   struct device *dev = get_driver_device_from_file(file);
   struct device_data *data = dev_get_drvdata(dev);
 
@@ -140,7 +140,6 @@ static ssize_t write(struct file *file, const char __user *user_buf,
     goto end;
   }
   
-  // Will this blow up in certain conditions? Idk.
   struct device *dev = get_driver_device_from_file(file);
   struct device_data *data = dev_get_drvdata(dev); 
   update_led_state(data, state);
@@ -163,20 +162,20 @@ static int driver_probe(struct platform_device *pdev) {
 
   if (g_current_devices == g_max_devices) {
     dev_err(dev, "Driver only supports up to %d devices", g_max_devices);
-    return -1; // TODO Correct error number.
+    return -100;
   }
 
-  struct device_data *data = devm_kzalloc(dev, sizeof(struct device_data), GFP_KERNEL);
+  struct device_data *data = devm_kzalloc(dev, sizeof(struct device_data),
+                                          GFP_KERNEL);
 	if (!data) {
-		result = -ENOMEM;
+		return -ENOMEM;
 	}
 
 	enum gpiod_flags gpio_flags = GPIOD_OUT_LOW;
   data->led_gpio= devm_gpiod_get(dev, "power", gpio_flags);
   if (IS_ERR(data->led_gpio)) {
     dev_err(dev, "Failed to bind led GPIO.");
-    // TODO kzalloc memory leak.
-    return -1; // TODO Correct error number.
+    return -100;
   }
   data->led_state.power = gpio_flags == GPIOD_OUT_HIGH;
 
@@ -186,8 +185,7 @@ static int driver_probe(struct platform_device *pdev) {
   result = cdev_add(&data->cdev, data->device_number, 1);
   if (result) {
     dev_err(&pdev->dev, "Failed to create character device.");
-    // TODO kzalloc memory leak.
-    return result;
+    goto cdev_error;
   }
 
   struct device* device = device_create(
@@ -200,20 +198,28 @@ static int driver_probe(struct platform_device *pdev) {
   );
   if (IS_ERR(device)) {
     dev_err(dev, "Failed to create sysfs device");
-    // TODO kzalloc memory leak.
-    return -2; // TODO Correct error number.
+    result = -100;
+    goto device_error;
   }
 
   dev_set_drvdata(dev, data);
-
   g_current_devices++;
+
   return 0;
+
+  device_error:
+  device_destroy(g_device_class, data->device_number);
+  cdev_error:
+  cdev_del(&data->cdev);
+
+  return result;
 }
 
 static void driver_remove(struct platform_device *pdev) {
   struct device *dev = &pdev->dev;
   struct device_data *data = dev_get_drvdata(dev);
 
+  timer_delete(&data->led_blink_timer);
   device_destroy(g_device_class, data->device_number);
   cdev_del(&data->cdev);
 
@@ -239,40 +245,39 @@ static struct platform_driver g_led_driver = {
 };
 
 int init_module() {
-  printk("INIT");
   int result;
   
   g_device_class = class_create("led");
   if (IS_ERR(g_device_class)) {
-    return -1; // TODO Correct error number.
+    printk(KERN_ERR "Failed to create sysfs class");
+    return -100;
   }
 
   result = alloc_chrdev_region(&g_device_major, 0, g_max_devices, "led-driver");
   if (result) {
-    // TODO Free chrdev_region, remove class.
-    return result;
+    goto device_alloc_error;
   }
   g_device_major = MAJOR(g_device_major);
 
-  g_workqueue = alloc_workqueue("led-driver-wq", WQ_HIGHPRI, g_max_devices);
-  if (g_workqueue == NULL) {
-    return -2; // TODO Correct error number.
-  }
-
   result = platform_driver_register(&g_led_driver);
   if (result) {
-    return result;
+    goto driver_register_error;
   }
 
   return 0;
+
+  driver_register_error:
+  unregister_chrdev_region(g_device_major, g_max_devices);
+  device_alloc_error:
+  class_destroy(g_device_class);
+
+  return result;
 }
 
 void cleanup_module() {
-  printk("CLEANUP");
-  flush_workqueue(g_workqueue);
   platform_driver_unregister(&g_led_driver);
   class_destroy(g_device_class);
-  unregister_chrdev_region(g_device_major, 1);
+  unregister_chrdev_region(g_device_major, g_max_devices);
 }
 
 MODULE_LICENSE("GPL");
