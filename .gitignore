@@ -5,3 +5,5 @@
 *.mod.c
 *.ko
 *.symvers
+.helix/
+compile_commands.json
