@@ -10,16 +10,18 @@
 
 #define MAX_BUF_LEN 128
 
-static const size_t g_max_devices = 4;
+// TODO: Dynamically allocate minor numbers without a limit (if possible).
+#define MAX_DEVICES 3
 static size_t g_current_devices = 0;
+static bool g_device_minor_allocation_list[MAX_DEVICES] = {};
 
-static struct class *g_device_class;
 static dev_t g_device_major;
+static struct class *g_device_class;
 
 struct led_state {
   bool power;
-  size_t blink_interval;
-  size_t blink_length;
+  uint32_t blink_interval;
+  uint32_t blink_length;
 };
 
 struct device_data {
@@ -30,6 +32,23 @@ struct device_data {
   bool led_blink_timer_previous_state;
   struct led_state led_state;
 };
+
+static bool get_device_minor(dev_t *num) {
+  for (int i = 0; i < MAX_DEVICES; i++) {
+    if (!g_device_minor_allocation_list[i]) {
+      g_device_minor_allocation_list[i] = true;
+      g_current_devices++;
+      *num = MKDEV(g_device_major, i);
+      return true;
+    }
+  }
+  return false;
+}
+
+static void free_device_minor(dev_t num) {
+  g_device_minor_allocation_list[MINOR(num)] = false;
+  g_current_devices--;
+}
 
 static struct device *get_driver_device_from_file(struct file *file) {
   struct kobject *driver_device_kobj = file->f_inode->i_cdev->kobj.parent;
@@ -160,9 +179,9 @@ static int driver_probe(struct platform_device *pdev) {
 
   dev_info(dev, "Probing");
 
-  if (g_current_devices == g_max_devices) {
-    dev_err(dev, "Driver only supports up to %d devices", g_max_devices);
-    return -100;
+  if (g_current_devices == MAX_DEVICES) {
+    dev_err(dev, "Driver only supports up to %d devices", MAX_DEVICES);
+    return -ENOSPC; // Might be a better error for this.
   }
 
   struct device_data *data = devm_kzalloc(dev, sizeof(struct device_data),
@@ -175,13 +194,14 @@ static int driver_probe(struct platform_device *pdev) {
   data->led_gpio= devm_gpiod_get(dev, "power", gpio_flags);
   if (IS_ERR(data->led_gpio)) {
     dev_err(dev, "Failed to bind led GPIO.");
-    return -100;
+    return PTR_ERR(data->led_gpio);
   }
   data->led_state.power = gpio_flags == GPIOD_OUT_HIGH;
 
   cdev_init(&data->cdev, &cdev_operations);
   cdev_set_parent(&data->cdev, &dev->kobj);
-  data->device_number = MKDEV(g_device_major, g_current_devices);
+  // Should always succeed as device limit is checked at the start of probing.
+  BUG_ON(!get_device_minor(&data->device_number));
   result = cdev_add(&data->cdev, data->device_number, 1);
   if (result) {
     dev_err(&pdev->dev, "Failed to create character device.");
@@ -198,12 +218,11 @@ static int driver_probe(struct platform_device *pdev) {
   );
   if (IS_ERR(device)) {
     dev_err(dev, "Failed to create sysfs device");
-    result = -100;
+    result = PTR_ERR(device);
     goto device_error;
   }
 
   dev_set_drvdata(dev, data);
-  g_current_devices++;
 
   return 0;
 
@@ -211,6 +230,7 @@ static int driver_probe(struct platform_device *pdev) {
   device_destroy(g_device_class, data->device_number);
   cdev_error:
   cdev_del(&data->cdev);
+  free_device_minor(data->device_number);
 
   return result;
 }
@@ -219,14 +239,12 @@ static void driver_remove(struct platform_device *pdev) {
   struct device *dev = &pdev->dev;
   struct device_data *data = dev_get_drvdata(dev);
 
-  timer_delete(&data->led_blink_timer);
+  timer_shutdown_sync(&data->led_blink_timer);
   device_destroy(g_device_class, data->device_number);
   cdev_del(&data->cdev);
+  free_device_minor(data->device_number);
 
   dev_info(dev, "Removed");
-  // Currently does not release internal dev minor number upon device removal.
-  // Probably does not need to, as there is not intention of supporting
-  // hot-plugging in this driver.
 }
 
 static const struct of_device_id g_driver_match[] = {
@@ -250,10 +268,10 @@ int init_module() {
   g_device_class = class_create("led");
   if (IS_ERR(g_device_class)) {
     printk(KERN_ERR "Failed to create sysfs class");
-    return -100;
+    return PTR_ERR(g_device_class);
   }
 
-  result = alloc_chrdev_region(&g_device_major, 0, g_max_devices, "led-driver");
+  result = alloc_chrdev_region(&g_device_major, 0, MAX_DEVICES, "led-driver");
   if (result) {
     goto device_alloc_error;
   }
@@ -267,7 +285,7 @@ int init_module() {
   return 0;
 
   driver_register_error:
-  unregister_chrdev_region(g_device_major, g_max_devices);
+  unregister_chrdev_region(g_device_major, MAX_DEVICES);
   device_alloc_error:
   class_destroy(g_device_class);
 
@@ -277,7 +295,7 @@ int init_module() {
 void cleanup_module() {
   platform_driver_unregister(&g_led_driver);
   class_destroy(g_device_class);
-  unregister_chrdev_region(g_device_major, g_max_devices);
+  unregister_chrdev_region(g_device_major, MAX_DEVICES);
 }
 
 MODULE_LICENSE("GPL");
