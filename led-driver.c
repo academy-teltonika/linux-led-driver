@@ -7,6 +7,7 @@
 #include <linux/fs.h>
 #include <linux/delay.h>
 #include <linux/string.h>
+
 #define MAX_BUF_LEN 128
 
 // TODO: Dynamically allocate minor numbers without a limit (if possible).
@@ -92,12 +93,12 @@ static void blink_led(struct timer_list *timer)
 	bool *blink_previous_state = &data->led_blink_timer_previous_state;
 
 	if (*blink_previous_state) {
-		gpiod_direction_output(data->led_gpio, false);
+		gpiod_set_value(data->led_gpio, false);
 		*blink_previous_state = false;
 		mod_timer(timer, jiffies + msecs_to_jiffies(
 						   led_state->blink_interval));
 	} else {
-		gpiod_direction_output(data->led_gpio, true);
+		gpiod_set_value(data->led_gpio, true);
 		*blink_previous_state = true;
 		mod_timer(timer,
 			  jiffies + msecs_to_jiffies(led_state->blink_length));
@@ -106,7 +107,7 @@ static void blink_led(struct timer_list *timer)
 
 static void update_led_state(struct device_data *data, struct led_state state)
 {
-	timer_shutdown_sync(&data->led_blink_timer);
+	timer_shutdown_sync(&data->led_blink_timer); // Might be overkill.
 
 	data->led_state = state;
 
@@ -199,17 +200,18 @@ static int driver_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	}
 
-	enum gpiod_flags gpio_flags = GPIOD_OUT_LOW;
+	enum gpiod_flags gpio_flags = GPIOD_OUT_LOW; 
 	data->led_gpio = devm_gpiod_get(dev, "power", gpio_flags);
 	if (IS_ERR(data->led_gpio)) {
-		dev_err(dev, "Failed to bind led GPIO.");
+		dev_err(dev, "Failed to bind or configure led GPIO.");
 		return PTR_ERR(data->led_gpio);
 	}
 	data->led_state.power = gpio_flags == GPIOD_OUT_HIGH;
 
 	cdev_init(&data->cdev, &cdev_operations);
 	cdev_set_parent(&data->cdev, &dev->kobj);
-	// Should always succeed as device limit is checked at the start of probing.
+	/* Should always succeed as device limit
+	is checked at the start of probing. */
 	BUG_ON(!get_device_minor(&data->device_number));
 	result = cdev_add(&data->cdev, data->device_number, 1);
 	if (result) {
@@ -258,13 +260,13 @@ static const struct of_device_id g_driver_match[] = {
 };
 
 static struct platform_driver g_led_driver = {
-.driver = {
-    .name = "led-driver",
-    .owner = THIS_MODULE,
-    .of_match_table = g_driver_match,
-  },
-  .probe = driver_probe,
-  .remove = driver_remove,
+	.driver = {
+		.name = "led-driver",
+		.owner = THIS_MODULE,
+		.of_match_table = g_driver_match,
+	},
+	.probe = driver_probe,
+	.remove = driver_remove,
 };
 
 int init_module()
